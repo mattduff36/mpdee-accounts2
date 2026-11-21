@@ -111,3 +111,29 @@ test("rejects evidence JSON without a lines array", () => {
 test("rejects an empty lines array", () => {
   assert.throws(() => parseInvoiceImportJson(JSON.stringify({ schemaVersion: 1, lines: [] })), /does not contain any line items/)
 })
+
+test("imports client, explicit dates and zero-day terms independently of form defaults", () => {
+  const draft = parseInvoiceImportJson(JSON.stringify({
+    ...SAMPLE, clientName: " Forest Farm Tree Services ", paymentTerms: 0,
+    issueDate: "2026-11-21", dueDate: "2026-11-23",
+  }), { clients: [{ id: "ffts", name: "Forest Farm Tree Services" }], paymentTerms: 30 })
+  assert.equal(draft.clientId, "ffts")
+  assert.equal(draft.paymentTerms, 0)
+  assert.equal(draft.issueDate, "2026-11-21")
+  assert.equal(draft.dueDate, "2026-11-23")
+})
+
+test("does not silently pick a different client and rejects impossible dates", () => {
+  assert.throws(() => parseInvoiceImportJson(JSON.stringify({ ...SAMPLE, clientName: "Missing" }), { clients: [] }), /matched/)
+  assert.throws(() => parseInvoiceImportJson(JSON.stringify({ ...SAMPLE, issueDate: "2026-02-30" })), /valid date/)
+})
+
+test("retains a fixed subscription as one billable item and derives a due date", () => {
+  const draft = parseInvoiceImportJson(JSON.stringify({
+    ...SAMPLE, paymentTerms: 30, issueDate: "2026-11-21",
+    lines: [{ hours: 0, rate: 0, amount: 25, text: "Monthly subscription" }],
+  }))
+  assert.equal(draft.items[0].quantity, "1")
+  assert.equal(draft.items[0].unitPrice, "25.00")
+  assert.equal(draft.dueDate, "2026-12-21")
+})

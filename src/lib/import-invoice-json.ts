@@ -7,6 +7,8 @@ export type ImportedInvoiceItem = {
 }
 
 export type ImportedInvoiceDraft = {
+  clientId: string | null
+  paymentTerms: number | null
   issueDate: string | null
   dueDate: string | null
   notes: string
@@ -15,7 +17,7 @@ export type ImportedInvoiceDraft = {
 }
 
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/
-const HOURS_AMOUNT_SUFFIX = /\s+—\s+\d+(?:\.\d+)?h × £[\d.]+ = £[\d.]+\s*$/
+const PRICING_SUFFIX = /\s+[-\u2013\u2014]\s+(?:\d+(?:\.\d+)?\s*(?:h|hours?)\s*[x\u00d7]\s*\u00a3[\d.]+\s*=\s*\u00a3[\d.]+|\u00a3[\d.]+\s+fixed fee)\s*$/iu
 
 export function addCalendarDays(isoDate: string, days: number): string {
   const match = ISO_DAY.exec(isoDate)
@@ -61,7 +63,7 @@ function mapBusinessArea(kind: unknown): ImportedInvoiceItem["businessArea"] {
 }
 
 function lineDescription(line: Record<string, unknown>): string {
-  const text = asString(line.text).replace(HOURS_AMOUNT_SUFFIX, "").trim()
+  const text = asString(line.text).replace(PRICING_SUFFIX, "").trim()
   if (text) return text
 
   const label = asString(line.label)
@@ -82,7 +84,8 @@ function parseLine(line: unknown, index: number): ImportedInvoiceItem {
 
   const hours = asFiniteNumber(record.hours)
   const rate = asFiniteNumber(record.rate)
-  if (hours == null || rate == null) {
+  const fixedAmount = hours === 0 ? asFiniteNumber(record.amount) : null
+  if (hours == null || (rate == null && fixedAmount == null)) {
     throw new Error(`Line ${index + 1} is missing hours or rate.`)
   }
 
@@ -93,14 +96,39 @@ function parseLine(line: unknown, index: number): ImportedInvoiceItem {
 
   return {
     description,
-    quantity: formatQuantity(hours),
-    unitPrice: formatPounds(rate),
+    quantity: formatQuantity(fixedAmount === null ? hours : 1),
+    unitPrice: formatPounds(fixedAmount ?? rate ?? 0),
     agencyCommission: "0",
     businessArea: mapBusinessArea(record.kind),
   }
 }
 
-export function parseInvoiceImportJson(raw: string, options?: { paymentTerms?: number }): ImportedInvoiceDraft {
+type ImportOptions = { paymentTerms?: number; clients?: ReadonlyArray<{ id: string; name: string }> }
+
+function readIsoDay(value: unknown, label: string): string | null {
+  if (value == null) return null
+  const day = asString(value)
+  const parsed = new Date(day + "T00:00:00Z")
+  if (!ISO_DAY.test(day) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) {
+    throw new Error(label + " must be a valid date in YYYY-MM-DD format.")
+  }
+  return day
+}
+
+function resolveClient(record: Record<string, unknown>, clients: ImportOptions["clients"]): string | null {
+  const id = asString(record.clientId)
+  const name = asString(record.clientName)
+  if (!id && !name) return null
+  if (!clients) return null
+  const normalise = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase()
+  const matches = clients.filter((client) => id ? client.id === id : normalise(client.name) === normalise(name))
+  if (matches.length !== 1) {
+    throw new Error("The imported client could not be matched to exactly one active client: " + (name || id) + ".")
+  }
+  return matches[0].id
+}
+
+export function parseInvoiceImportJson(raw: string, options?: ImportOptions): ImportedInvoiceDraft {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
@@ -126,16 +154,25 @@ export function parseInvoiceImportJson(raw: string, options?: { paymentTerms?: n
   }
 
   const period = asRecord(record.period)
-  const issueDate = period && ISO_DAY.test(asString(period.to)) ? asString(period.to) : null
-  const paymentTerms = options?.paymentTerms
-  const dueDate =
-    issueDate && paymentTerms != null && Number.isFinite(paymentTerms) ? addCalendarDays(issueDate, Number(paymentTerms)) : null
+  const issueDate = readIsoDay(record.issueDate, "Issue date") ?? readIsoDay(period?.to, "Period end")
+  const paymentTerms = asFiniteNumber(record.paymentTerms)
+  if (record.paymentTerms != null && (paymentTerms == null || !Number.isSafeInteger(paymentTerms) || paymentTerms < 0)) {
+    throw new Error("Payment terms must be a non-negative whole number of days.")
+  }
+  const effectiveTerms = paymentTerms ?? options?.paymentTerms
+  const dueDate = readIsoDay(record.dueDate, "Due date") ??
+    (issueDate && effectiveTerms != null && Number.isFinite(effectiveTerms)
+      ? readIsoDay(addCalendarDays(issueDate, effectiveTerms), "Due date")
+      : null)
+  if (issueDate && dueDate && dueDate < issueDate) throw new Error("Due date cannot be before issue date.")
 
   const coverageNotes = Array.isArray(record.coverageNotes)
     ? record.coverageNotes.map(asString).filter(Boolean).join("\n\n")
     : ""
 
   return {
+    clientId: resolveClient(record, options?.clients),
+    paymentTerms,
     issueDate,
     dueDate,
     notes: asString(record.title),

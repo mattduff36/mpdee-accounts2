@@ -102,7 +102,8 @@ export function NewInvoiceForm({
   async function importFile(file: File) {
     try {
       const draft = parseInvoiceImportJson(await file.text(), {
-        paymentTerms: Number(paymentTerms) || defaultPaymentTerms,
+        paymentTerms: paymentTerms.trim() ? Number(paymentTerms) : defaultPaymentTerms,
+        clients,
       })
       if (formHasContent() && !window.confirm("Replace the current invoice details with the imported file?")) {
         return
@@ -114,6 +115,8 @@ export function NewInvoiceForm({
         })),
       )
       nextId.current = draft.items.length
+      if (draft.clientId) setClientId(draft.clientId)
+      if (draft.paymentTerms !== null) setPaymentTerms(String(draft.paymentTerms))
       if (draft.issueDate) setIssueDate(draft.issueDate)
       if (draft.dueDate) setDueDate(draft.dueDate)
       setNotes(draft.notes)
